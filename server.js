@@ -1,279 +1,37 @@
 "use strict";
-
-const express = require("express");
-const cors = require("cors");
-const fs = require("fs");
-const path = require("path");
-const crypto = require("crypto");
-
-const app = express();
-const PORT = Number(process.env.PORT || 3000);
-const DEVICE_API_KEY = process.env.DGL_DEVICE_API_KEY || "CAMBIA-ESTA-CLAVE-DGL";
-const ADMIN_KEY = process.env.DGL_ADMIN_KEY || "DGL-ADMIN-CHANGE-ME";
-const ACTION_PIN = process.env.DGL_ACTION_PIN || "2324";
-const DATA_FILE = process.env.DGL_DATA_FILE || path.join(__dirname, "data", "store.json");
-
-app.use(cors());
-app.use(express.json({ limit: "100kb" }));
-app.use(express.static(path.join(__dirname, "public")));
-
-function blankTelemetry() {
-  return {
-    totalToday: 0, totalWeek: 0, totalMonth: 0, totalHistoric: 0,
-    totalIn1: 0, totalIn2: 0, totalOut1: 0, totalOut2: 0,
-    pending1: 0, pending2: 0, state1: "SIN DATOS", state2: "SIN DATOS",
-    wifiRssi: -100, audioVolume: 22, muted: false,
-    error1: false, error2: false, acceptors1: true, acceptors2: true,
-    song: 0, voice: 0, uptimeSeconds: 0
-  };
-}
-
-function seedMachine(id, name, location) {
-  return {
-    id, name, location, updatedAt: null, telemetry: blankTelemetry(),
-    events: [], commands: [], collectionBaselineHistoric: 0,
-    collectionBaselineAt: null, collections: []
-  };
-}
-
-function initialStore() {
-  return {
-    version: 3,
-    machines: {
-      "DGL-01": seedMachine("DGL-01", "Cascada Galería Esmeralda", "Galería Esmeralda, Los Andes"),
-      "DGL-02": seedMachine("DGL-02", "Cascada Boulevard", "Boulevard Prat, San Felipe")
-    }
-  };
-}
-
-function normalizeMachine(machine) {
-  machine.telemetry = { ...blankTelemetry(), ...(machine.telemetry || {}) };
-  machine.events = Array.isArray(machine.events) ? machine.events : [];
-  machine.commands = Array.isArray(machine.commands) ? machine.commands : [];
-  machine.collections = Array.isArray(machine.collections) ? machine.collections : [];
-  machine.collectionBaselineHistoric = Number(machine.collectionBaselineHistoric || 0);
-  machine.collectionBaselineAt = machine.collectionBaselineAt || null;
-  machine.location = machine.location || "";
-  machine.name = machine.name || machine.id;
-  return machine;
-}
-
-function normalizeStore(value) {
-  const fallback = initialStore();
-  const s = value && typeof value === "object" ? value : fallback;
-  s.version = 3;
-  s.machines = s.machines && typeof s.machines === "object" ? s.machines : {};
-  for (const [id, machine] of Object.entries(s.machines)) {
-    machine.id = machine.id || id;
-    normalizeMachine(machine);
-  }
-  for (const [id, machine] of Object.entries(fallback.machines)) {
-    if (!s.machines[id]) s.machines[id] = machine;
-  }
-  return s;
-}
-
-function saveStore(s) {
-  fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-  const tmp = `${DATA_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
-  fs.renameSync(tmp, DATA_FILE);
-}
-
-function loadStore() {
-  try { return normalizeStore(JSON.parse(fs.readFileSync(DATA_FILE, "utf8"))); }
-  catch (_) { const s = initialStore(); saveStore(s); return s; }
-}
-
-let store = loadStore();
-
-function safeEqual(a, b) {
-  const aa = Buffer.from(String(a || ""));
-  const bb = Buffer.from(String(b || ""));
-  if (aa.length !== bb.length) return false;
-  return crypto.timingSafeEqual(aa, bb);
-}
-
-function requireDeviceKey(req, res, next) {
-  if (!safeEqual(req.get("x-api-key"), DEVICE_API_KEY)) {
-    return res.status(401).json({ ok: false, error: "API key de dispositivo inválida" });
-  }
-  next();
-}
-
-function requireAdmin(req, res, next) {
-  if (!safeEqual(req.get("x-admin-key"), ADMIN_KEY)) {
-    return res.status(401).json({ ok: false, error: "Clave de administrador incorrecta" });
-  }
-  next();
-}
-
-function requireActionPin(pin) { return safeEqual(pin, ACTION_PIN); }
-function getMachine(id) { return store.machines[id] || null; }
-function ensureMachine(id, name = id) {
-  if (!store.machines[id]) store.machines[id] = seedMachine(id, name, "");
-  return normalizeMachine(store.machines[id]);
-}
-function isOnline(machine) {
-  const lastSeen = machine.updatedAt ? Date.parse(machine.updatedAt) : 0;
-  return Boolean(lastSeen && Date.now() - lastSeen < 15000);
-}
-function currentCollectionAmount(machine) {
-  const historic = Number(machine.telemetry?.totalHistoric || 0);
-  const baseline = Number(machine.collectionBaselineHistoric || 0);
-  return historic >= baseline ? historic - baseline : historic;
-}
-function collectionsTotal(machine) {
-  return machine.collections.reduce((sum, item) => sum + Number(item.amount || 0), 0);
-}
-function publicMachine(machine, includeSensitive = false) {
-  const result = {
-    id: machine.id, name: machine.name, location: machine.location,
-    updatedAt: machine.updatedAt, online: isOnline(machine),
-    telemetry: { ...(machine.telemetry || {}) },
-    collectionCurrent: currentCollectionAmount(machine),
-    collectionSince: machine.collectionBaselineAt,
-    collectionsCount: machine.collections.length,
-    collectionsTotal: collectionsTotal(machine),
-    events: machine.events.slice(0, 100)
-  };
-  if (!includeSensitive) delete result.telemetry.totalHistoric;
-  return result;
-}
-function addEvent(machine, type, message) {
-  machine.events.unshift({ id: crypto.randomUUID(), at: new Date().toISOString(), type, message });
-  machine.events = machine.events.slice(0, 120);
-}
-
-app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, service: "Devine Golden Luck Cloud", now: new Date().toISOString() });
-});
-
-app.post("/api/login", (req, res) => {
-  if (!safeEqual(req.body?.key, ADMIN_KEY)) return res.status(401).json({ ok: false, error: "Clave incorrecta" });
-  res.json({ ok: true });
-});
-
-app.get("/api/machines", requireAdmin, (_req, res) => {
-  const machines = Object.values(store.machines)
-    .map(machine => publicMachine(normalizeMachine(machine), false))
-    .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
-  res.json({ ok: true, machines });
-});
-
-app.get("/api/machines/:id", requireAdmin, (req, res) => {
-  const machine = getMachine(req.params.id);
-  if (!machine) return res.status(404).json({ ok: false, error: "Máquina no encontrada" });
-  res.json({ ok: true, machine: publicMachine(normalizeMachine(machine), false) });
-});
-
-app.get("/api/machines/:id/collections", requireAdmin, (req, res) => {
-  const machine = getMachine(req.params.id);
-  if (!machine) return res.status(404).json({ ok: false, error: "Máquina no encontrada" });
-  normalizeMachine(machine);
-  res.json({ ok: true, machine: {
-    id: machine.id, name: machine.name, location: machine.location, online: isOnline(machine),
-    totalHistoric: Number(machine.telemetry.totalHistoric || 0),
-    current: currentCollectionAmount(machine), totalCollected: collectionsTotal(machine),
-    count: machine.collections.length, since: machine.collectionBaselineAt,
-    collections: machine.collections.slice().reverse()
-  }});
-});
-
-app.post("/api/machines/:id/collections", requireAdmin, (req, res) => {
-  const machine = getMachine(req.params.id);
-  if (!machine) return res.status(404).json({ ok: false, error: "Máquina no encontrada" });
-  normalizeMachine(machine);
-  if (!requireActionPin(req.body?.pin)) return res.status(403).json({ ok: false, error: "Código de confirmación incorrecto" });
-  if (!isOnline(machine)) return res.status(409).json({ ok: false, error: "La máquina debe estar ONLINE para registrar una recaudación segura" });
-
-  const historic = Number(machine.telemetry.totalHistoric || 0);
-  const amount = currentCollectionAmount(machine);
-  const now = new Date().toISOString();
-  const record = {
-    id: crypto.randomUUID(), at: now, amount, historicAtCollection: historic,
-    todayAtCollection: Number(machine.telemetry.totalToday || 0),
-    monthAtCollection: Number(machine.telemetry.totalMonth || 0),
-    note: String(req.body?.note || "").slice(0, 180)
-  };
-  machine.collections.push(record);
-  machine.collectionBaselineHistoric = historic;
-  machine.collectionBaselineAt = now;
-  addEvent(machine, "collection", `Recaudación registrada: $${amount.toLocaleString("es-CL")}`);
-  saveStore(store);
-  res.status(201).json({ ok: true, collection: record, current: 0 });
-});
-
-app.post("/api/device/telemetry", requireDeviceKey, (req, res) => {
-  const { machineId, machineName, location, telemetry, event } = req.body || {};
-  if (!machineId || !telemetry || typeof telemetry !== "object") {
-    return res.status(400).json({ ok: false, error: "machineId y telemetry son obligatorios" });
-  }
-  const machine = ensureMachine(String(machineId), machineName || String(machineId));
-  machine.name = machineName || machine.name;
-  if (location) machine.location = String(location);
-  machine.updatedAt = new Date().toISOString();
-  machine.telemetry = { ...machine.telemetry, ...telemetry };
-  if (event && typeof event === "object") addEvent(machine, String(event.type || "info"), String(event.message || ""));
-  saveStore(store);
-  res.json({ ok: true, serverTime: machine.updatedAt });
-});
-
-app.post("/api/machines/:id/commands", requireAdmin, (req, res) => {
-  const machine = getMachine(req.params.id);
-  if (!machine) return res.status(404).json({ ok: false, error: "Máquina no encontrada" });
-  normalizeMachine(machine);
-  const allowed = new Set(["pay","reset_error","enable_acceptors","hopper_manual","set_volume","next_song","set_mute","play_voice","change_wifi","restart_esp"]);
-  const { type, payload = {} } = req.body || {};
-  if (!allowed.has(type)) return res.status(400).json({ ok: false, error: "Comando no permitido" });
-  if (!isOnline(machine)) return res.status(409).json({ ok: false, error: "La máquina está OFFLINE" });
-
-  if (type === "pay") {
-    if (!requireActionPin(payload.confirmationCode)) return res.status(403).json({ ok: false, error: "Código 2324 requerido para pagos remotos" });
-    const amount = Number(payload.amount);
-    if (!Number.isInteger(amount) || amount < 100 || amount > 20000 || amount % 100 !== 0) {
-      return res.status(400).json({ ok: false, error: "El pago debe ser múltiplo de $100 entre $100 y $20.000" });
-    }
-    if (![1, 2].includes(Number(payload.changer))) return res.status(400).json({ ok: false, error: "Cambiador inválido" });
-  }
-
-  const command = { id: crypto.randomUUID(), type, payload, createdAt: new Date().toISOString(), status: "pending" };
-  machine.commands.push(command);
-  machine.commands = machine.commands.slice(-300);
-  addEvent(machine, "command", `Comando enviado: ${type}`);
-  saveStore(store);
-  res.status(201).json({ ok: true, command });
-});
-
-app.get("/api/device/:id/commands/next", requireDeviceKey, (req, res) => {
-  const machine = getMachine(req.params.id);
-  if (!machine) return res.status(404).json({ ok: false, error: "Máquina no encontrada" });
-  normalizeMachine(machine);
-  const command = machine.commands.find(item => item.status === "pending") || null;
-  if (command) {
-    command.status = "delivered";
-    command.deliveredAt = new Date().toISOString();
-    saveStore(store);
-  }
-  res.json({ ok: true, command });
-});
-
-app.post("/api/device/:id/commands/:commandId/ack", requireDeviceKey, (req, res) => {
-  const machine = getMachine(req.params.id);
-  if (!machine) return res.status(404).json({ ok: false, error: "Máquina no encontrada" });
-  normalizeMachine(machine);
-  const command = machine.commands.find(item => item.id === req.params.commandId);
-  if (!command) return res.status(404).json({ ok: false, error: "Comando no encontrado" });
-  command.status = req.body?.ok === false ? "failed" : "done";
-  command.result = String(req.body?.result || "");
-  command.completedAt = new Date().toISOString();
-  saveStore(store);
-  res.json({ ok: true });
-});
-
-app.use((req, res) => {
-  if (req.path.startsWith("/api/")) return res.status(404).json({ ok: false, error: "Ruta API no encontrada" });
-  res.sendFile(path.join(__dirname, "public", "index.html"));
-});
-
-app.listen(PORT, "0.0.0.0", () => console.log(`Devine Golden Luck Cloud listo en puerto ${PORT}`));
+const express=require("express"),cors=require("cors"),crypto=require("crypto"),path=require("path"),{Pool}=require("pg");
+const app=express(),PORT=Number(process.env.PORT||3000),DB=process.env.DATABASE_URL,DEVICE_KEY=process.env.DGL_DEVICE_API_KEY,ADMIN_KEY=process.env.DGL_ADMIN_KEY,PIN=process.env.DGL_ACTION_PIN;
+const pool=new Pool({connectionString:DB,ssl:DB&&!/localhost|127\.0\.0\.1/.test(DB)?{rejectUnauthorized:false}:undefined,connectionTimeoutMillis:10000});
+pool.on("error",e=>console.error("PostgreSQL:",e.message));app.use(cors());app.use(express.json({limit:"100kb"}));app.use(express.static(path.join(__dirname,"public")));
+const blank=()=>({totalToday:0,totalWeek:0,totalMonth:0,totalHistoric:0,totalIn1:0,totalIn2:0,totalOut1:0,totalOut2:0,pending1:0,pending2:0,state1:"SIN DATOS",state2:"SIN DATOS",wifiRssi:-100,audioVolume:22,muted:false,error1:false,error2:false,acceptors1:true,acceptors2:true,song:0,voice:0,uptimeSeconds:0}),num=v=>Number(v||0);
+function equal(a,b){const x=Buffer.from(String(a||"")),y=Buffer.from(String(b||""));return x.length===y.length&&crypto.timingSafeEqual(x,y)}
+function device(req,res,next){if(!equal(req.get("x-api-key"),DEVICE_KEY))return res.status(401).json({ok:false,error:"API key de dispositivo inválida"});next()}
+function admin(req,res,next){if(!equal(req.get("x-admin-key"),ADMIN_KEY))return res.status(401).json({ok:false,error:"Clave de administrador incorrecta"});next()}
+const online=at=>{const t=at?new Date(at).getTime():0;return !!(t&&Date.now()-t<15000)},current=(t,b)=>{const h=num(t?.totalHistoric),base=num(b);return h>=base?h-base:h};
+async function tx(fn){const c=await pool.connect();try{await c.query("BEGIN");const out=await fn(c);await c.query("COMMIT");return out}catch(e){await c.query("ROLLBACK");throw e}finally{c.release()}}
+const event=(c,id,type,message)=>c.query("INSERT INTO events(id,machine_id,type,message)VALUES($1,$2,$3,$4)",[crypto.randomUUID(),id,String(type||"info").slice(0,50),String(message||"").slice(0,500)]);
+async function initializeDatabase(){if(!DB)throw Error("Falta DATABASE_URL");for(const [n,v] of [["DGL_DEVICE_API_KEY",DEVICE_KEY],["DGL_ADMIN_KEY",ADMIN_KEY],["DGL_ACTION_PIN",PIN]])if(!v)throw Error(`Falta ${n}`);await pool.query(`
+CREATE TABLE IF NOT EXISTS controllers(id TEXT PRIMARY KEY,name TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT NOW(),updated_at TIMESTAMPTZ DEFAULT NOW());
+CREATE TABLE IF NOT EXISTS machines(id TEXT PRIMARY KEY,controller_id TEXT REFERENCES controllers(id) ON DELETE SET NULL,name TEXT NOT NULL,location TEXT NOT NULL DEFAULT '',last_seen_at TIMESTAMPTZ,collection_baseline_historic BIGINT NOT NULL DEFAULT 0,collection_baseline_at TIMESTAMPTZ,created_at TIMESTAMPTZ DEFAULT NOW(),updated_at TIMESTAMPTZ DEFAULT NOW());
+CREATE TABLE IF NOT EXISTS machine_state(machine_id TEXT PRIMARY KEY REFERENCES machines(id) ON DELETE CASCADE,telemetry JSONB NOT NULL DEFAULT '{}',updated_at TIMESTAMPTZ DEFAULT NOW());
+CREATE TABLE IF NOT EXISTS telemetry_history(id BIGSERIAL PRIMARY KEY,machine_id TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,telemetry JSONB NOT NULL,recorded_at TIMESTAMPTZ DEFAULT NOW());
+CREATE TABLE IF NOT EXISTS events(id UUID PRIMARY KEY,machine_id TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,type TEXT NOT NULL,message TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT NOW());
+CREATE TABLE IF NOT EXISTS collections(id UUID PRIMARY KEY,machine_id TEXT NOT NULL REFERENCES machines(id) ON DELETE RESTRICT,amount BIGINT NOT NULL CHECK(amount>=0),historic_at_collection BIGINT NOT NULL CHECK(historic_at_collection>=0),today_at_collection BIGINT NOT NULL DEFAULT 0,month_at_collection BIGINT NOT NULL DEFAULT 0,note VARCHAR(180) NOT NULL DEFAULT '',created_at TIMESTAMPTZ DEFAULT NOW());
+CREATE TABLE IF NOT EXISTS commands(id UUID PRIMARY KEY,machine_id TEXT NOT NULL REFERENCES machines(id) ON DELETE RESTRICT,type TEXT NOT NULL,payload JSONB NOT NULL DEFAULT '{}',status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN('pending','delivered','done','failed')),result TEXT NOT NULL DEFAULT '',created_at TIMESTAMPTZ DEFAULT NOW(),delivered_at TIMESTAMPTZ,completed_at TIMESTAMPTZ);
+CREATE TABLE IF NOT EXISTS incidents(id UUID PRIMARY KEY,machine_id TEXT NOT NULL REFERENCES machines(id) ON DELETE RESTRICT,type TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'open',created_at TIMESTAMPTZ DEFAULT NOW(),resolved_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS telemetry_history_machine_time_idx ON telemetry_history(machine_id,recorded_at DESC);CREATE INDEX IF NOT EXISTS events_machine_time_idx ON events(machine_id,created_at DESC);CREATE INDEX IF NOT EXISTS collections_machine_time_idx ON collections(machine_id,created_at DESC);CREATE INDEX IF NOT EXISTS commands_pending_idx ON commands(machine_id,created_at)WHERE status='pending';`);await pool.query("INSERT INTO machines(id,name,location)VALUES('DGL-01','Cascada Galería Esmeralda','Galería Esmeralda, Los Andes'),('DGL-02','Cascada Boulevard','Boulevard Prat, San Felipe')ON CONFLICT(id)DO NOTHING");await pool.query("INSERT INTO machine_state(machine_id,telemetry)SELECT id,$1::jsonb FROM machines ON CONFLICT(machine_id)DO NOTHING",[JSON.stringify(blank())])}
+const base=`SELECT m.*,COALESCE(s.telemetry,'{}')telemetry,COALESCE(x.cnt,0)collection_count,COALESCE(x.total,0)collection_total FROM machines m LEFT JOIN machine_state s ON s.machine_id=m.id LEFT JOIN LATERAL(SELECT COUNT(*)cnt,COALESCE(SUM(amount),0)total FROM collections WHERE machine_id=m.id)x ON TRUE`;
+async function pub(m){const telemetry={...blank(),...m.telemetry};delete telemetry.totalHistoric;const events=(await pool.query("SELECT id,created_at at,type,message FROM events WHERE machine_id=$1 ORDER BY created_at DESC LIMIT 100",[m.id])).rows;return{id:m.id,name:m.name,location:m.location,updatedAt:m.last_seen_at,online:online(m.last_seen_at),telemetry,collectionCurrent:current(m.telemetry,m.collection_baseline_historic),collectionSince:m.collection_baseline_at,collectionsCount:num(m.collection_count),collectionsTotal:num(m.collection_total),events}}
+app.get("/api/health",async(_q,res)=>{try{await pool.query("SELECT 1");res.json({ok:true,db:"ok",service:"Devine Golden Luck Cloud",now:new Date().toISOString()})}catch(_){res.status(503).json({ok:false,db:"error",error:"PostgreSQL no disponible"})}});
+app.post("/api/login",(req,res)=>equal(req.body?.key,ADMIN_KEY)?res.json({ok:true}):res.status(401).json({ok:false,error:"Clave incorrecta"}));
+app.get("/api/machines",admin,async(_q,res,next)=>{try{const machines=await Promise.all((await pool.query(base+" ORDER BY m.name")).rows.map(pub));machines.sort((a,b)=>Number(b.online)-Number(a.online)||a.name.localeCompare(b.name));res.json({ok:true,machines})}catch(e){next(e)}});
+app.get("/api/machines/:id",admin,async(req,res,next)=>{try{const m=(await pool.query(base+" WHERE m.id=$1",[req.params.id])).rows[0];if(!m)return res.status(404).json({ok:false,error:"Máquina no encontrada"});res.json({ok:true,machine:await pub(m)})}catch(e){next(e)}});
+app.get("/api/machines/:id/collections",admin,async(req,res,next)=>{try{const m=(await pool.query(base+" WHERE m.id=$1",[req.params.id])).rows[0];if(!m)return res.status(404).json({ok:false,error:"Máquina no encontrada"});const rows=(await pool.query(`SELECT id,created_at at,amount,historic_at_collection "historicAtCollection",today_at_collection "todayAtCollection",month_at_collection "monthAtCollection",note FROM collections WHERE machine_id=$1 ORDER BY created_at DESC`,[m.id])).rows.map(r=>({...r,amount:num(r.amount),historicAtCollection:num(r.historicAtCollection),todayAtCollection:num(r.todayAtCollection),monthAtCollection:num(r.monthAtCollection)}));res.json({ok:true,machine:{id:m.id,name:m.name,location:m.location,online:online(m.last_seen_at),totalHistoric:num(m.telemetry?.totalHistoric),current:current(m.telemetry,m.collection_baseline_historic),totalCollected:num(m.collection_total),count:num(m.collection_count),since:m.collection_baseline_at,collections:rows}})}catch(e){next(e)}});
+app.post("/api/machines/:id/collections",admin,async(req,res,next)=>{if(!equal(req.body?.pin,PIN))return res.status(403).json({ok:false,error:"Código de confirmación incorrecto"});try{const record=await tx(async c=>{const m=(await c.query("SELECT m.*,COALESCE(s.telemetry,'{}')telemetry FROM machines m LEFT JOIN machine_state s ON s.machine_id=m.id WHERE m.id=$1 FOR UPDATE OF m",[req.params.id])).rows[0];if(!m)return null;if(!online(m.last_seen_at)){const e=Error("La máquina debe estar ONLINE para registrar una recaudación segura");e.status=409;throw e}const h=num(m.telemetry?.totalHistoric),amount=current(m.telemetry,m.collection_baseline_historic);const row=(await c.query(`INSERT INTO collections(id,machine_id,amount,historic_at_collection,today_at_collection,month_at_collection,note)VALUES($1,$2,$3,$4,$5,$6,$7)RETURNING id,created_at at,amount,historic_at_collection "historicAtCollection",today_at_collection "todayAtCollection",month_at_collection "monthAtCollection",note`,[crypto.randomUUID(),m.id,amount,h,num(m.telemetry?.totalToday),num(m.telemetry?.totalMonth),String(req.body?.note||"").slice(0,180)])).rows[0];await c.query("UPDATE machines SET collection_baseline_historic=$2,collection_baseline_at=NOW(),updated_at=NOW()WHERE id=$1",[m.id,h]);await event(c,m.id,"collection",`Recaudación registrada: $${amount.toLocaleString("es-CL")}`);return row});if(!record)return res.status(404).json({ok:false,error:"Máquina no encontrada"});for(const k of ["amount","historicAtCollection","todayAtCollection","monthAtCollection"])record[k]=num(record[k]);res.status(201).json({ok:true,collection:record,current:0})}catch(e){next(e)}});
+app.post("/api/device/telemetry",device,async(req,res,next)=>{const{machineId,machineName,location,telemetry,event:ev}=req.body||{};if(!machineId||!telemetry||typeof telemetry!=="object"||Array.isArray(telemetry))return res.status(400).json({ok:false,error:"machineId y telemetry son obligatorios"});try{const id=String(machineId).slice(0,100),serverTime=await tx(async c=>{await c.query(`INSERT INTO machines(id,name,location,last_seen_at)VALUES($1,$2,$3,NOW())ON CONFLICT(id)DO UPDATE SET name=COALESCE(NULLIF($2,''),machines.name),location=COALESCE(NULLIF($3,''),machines.location),last_seen_at=NOW(),updated_at=NOW()`,[id,String(machineName||id).slice(0,200),String(location||"").slice(0,300)]);const at=(await c.query(`INSERT INTO machine_state(machine_id,telemetry,updated_at)VALUES($1,$2::jsonb,NOW())ON CONFLICT(machine_id)DO UPDATE SET telemetry=machine_state.telemetry||EXCLUDED.telemetry,updated_at=NOW()RETURNING updated_at`,[id,JSON.stringify(telemetry)])).rows[0].updated_at;await c.query("INSERT INTO telemetry_history(machine_id,telemetry)VALUES($1,$2::jsonb)",[id,JSON.stringify(telemetry)]);if(ev&&typeof ev==="object"&&!Array.isArray(ev))await event(c,id,ev.type,ev.message);return at});res.json({ok:true,serverTime})}catch(e){next(e)}});
+app.post("/api/machines/:id/commands",admin,async(req,res,next)=>{const allowed=new Set(["pay","reset_error","enable_acceptors","hopper_manual","set_volume","next_song","set_mute","play_voice","change_wifi","restart_esp"]),{type,payload={}}=req.body||{};if(!allowed.has(type))return res.status(400).json({ok:false,error:"Comando no permitido"});if(!payload||typeof payload!=="object"||Array.isArray(payload))return res.status(400).json({ok:false,error:"Payload inválido"});if(type==="pay"){const amount=Number(payload.amount);if(!equal(payload.confirmationCode,PIN))return res.status(403).json({ok:false,error:"Código de confirmación requerido para pagos remotos"});if(!Number.isInteger(amount)||amount<100||amount>20000||amount%100)return res.status(400).json({ok:false,error:"El pago debe ser múltiplo de $100 entre $100 y $20.000"});if(![1,2].includes(Number(payload.changer)))return res.status(400).json({ok:false,error:"Cambiador inválido"})}try{const command=await tx(async c=>{const m=(await c.query("SELECT id,last_seen_at FROM machines WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];if(!m)return null;if(!online(m.last_seen_at)){const e=Error("La máquina está OFFLINE");e.status=409;throw e}const row=(await c.query(`INSERT INTO commands(id,machine_id,type,payload)VALUES($1,$2,$3,$4::jsonb)RETURNING id,type,payload,created_at "createdAt",status`,[crypto.randomUUID(),m.id,type,JSON.stringify(payload)])).rows[0];await event(c,m.id,"command",`Comando enviado: ${type}`);return row});if(!command)return res.status(404).json({ok:false,error:"Máquina no encontrada"});res.status(201).json({ok:true,command})}catch(e){next(e)}});
+app.get("/api/device/:machineId/commands/next",device,async(req,res,next)=>{try{if(!(await pool.query("SELECT 1 FROM machines WHERE id=$1",[req.params.machineId])).rowCount)return res.status(404).json({ok:false,error:"Máquina no encontrada"});const command=(await pool.query(`UPDATE commands SET status='delivered',delivered_at=NOW()WHERE id=(SELECT id FROM commands WHERE machine_id=$1 AND status='pending' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)AND status='pending' RETURNING id,type,payload,created_at "createdAt",status,delivered_at "deliveredAt"`,[req.params.machineId])).rows[0]||null;res.json({ok:true,command})}catch(e){next(e)}});
+app.post("/api/device/:machineId/commands/:commandId/ack",device,async(req,res,next)=>{try{const r=await pool.query("UPDATE commands SET status=$3,result=$4,completed_at=NOW()WHERE id=$1 AND machine_id=$2",[req.params.commandId,req.params.machineId,req.body?.ok===false?"failed":"done",String(req.body?.result||"").slice(0,1000)]);if(!r.rowCount)return res.status(404).json({ok:false,error:"Comando no encontrado"});res.json({ok:true})}catch(e){next(e)}});
+app.use((req,res)=>req.path.startsWith("/api/")?res.status(404).json({ok:false,error:"Ruta API no encontrada"}):res.sendFile(path.join(__dirname,"public","index.html")));
+app.use((e,_q,res,_n)=>{console.error(e);res.status(e.status||500).json({ok:false,error:e.status?e.message:"Error interno del servidor"})});
+async function start(){await initializeDatabase();return app.listen(PORT,"0.0.0.0",()=>console.log(`Devine Golden Luck Cloud listo en puerto ${PORT}`))}if(require.main===module)start().catch(e=>{console.error("No se pudo iniciar DGL Cloud:",e.message);process.exit(1)});module.exports={app,pool,initializeDatabase,start};
