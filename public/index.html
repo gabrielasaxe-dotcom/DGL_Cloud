@@ -123,6 +123,29 @@
           </article>
         </div>
 
+        <article class="panel glass top-gap" id="recoveryPanel">
+          <div class="panel-head">
+            <div><p class="eyebrow">RECUPERACIÓN</p><h3>Error / pago pendiente</h3></div>
+            <span class="lock">PIN 2324</span>
+          </div>
+
+          <p id="recoveryStatus" class="muted">Selecciona el cambiador.</p>
+
+          <label class="field-label" for="recoveryChanger">Cambiador</label>
+          <select id="recoveryChanger">
+            <option value="1">Cambiador 1</option>
+            <option value="2">Cambiador 2</option>
+          </select>
+
+          <div class="button-row">
+            <button id="authorizeRecoveryBtn" class="btn btn-gold">Autorizar y reintentar</button>
+            <button id="resetRecoveryBtn" class="btn btn-soft">Resetear error</button>
+            <button id="clearPendingBtn" class="btn btn-danger">Limpiar pendiente</button>
+          </div>
+
+          <p class="micro">Autorizar y reintentar continúa exactamente el pago pendiente cuando el firmware lo soporta.</p>
+        </article>
+
         <article class="panel glass top-gap">
           <div class="panel-head"><div><p class="eyebrow">SISTEMA</p><h3>Controles técnicos</h3></div></div>
           <div class="tech-grid">
