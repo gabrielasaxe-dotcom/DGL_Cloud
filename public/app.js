@@ -381,6 +381,8 @@ function render(machine) {
     'SIN DATOS'
   );
 
+  updateRecoveryStatus();
+
 
   /* WIFI */
 
@@ -1218,9 +1220,103 @@ function initVoices() {
 }
 
 
+function recoveryChanger() {
+  return Number($('recoveryChanger')?.value || 1);
+}
+
+function recoveryTelemetry() {
+  return currentMachine?.telemetry || {};
+}
+
+function updateRecoveryStatus() {
+  if (!$('recoveryStatus')) return;
+
+  const c = recoveryChanger();
+  const t = recoveryTelemetry();
+  const pending = Number(c === 1 ? t.pending1 : t.pending2) || 0;
+  const state = String(c === 1 ? (t.state1 || 'SIN DATOS') : (t.state2 || 'SIN DATOS'));
+  const needs = Boolean(c === 1 ? t.requiresResume1 : t.requiresResume2);
+
+  $('recoveryStatus').textContent =
+    `Cambiador ${c} · ${state} · ${pending} monedas pendientes${needs ? ' · REQUIERE AUTORIZACIÓN' : ''}`;
+}
+
+function requestRecovery() {
+  const c = recoveryChanger();
+  const t = recoveryTelemetry();
+  const pending = Number(c === 1 ? t.pending1 : t.pending2) || 0;
+  const needs = Boolean(c === 1 ? t.requiresResume1 : t.requiresResume2);
+
+  openModal({
+    title: 'Autorizar recuperación',
+    text: `Cambiador ${c} · ${pending} monedas pendientes. Ingresa el PIN 2324.`,
+    onConfirm: async pin => {
+      if (needs) {
+        await command('resume_pending', {
+          changer: c,
+          confirmationCode: pin
+        });
+      } else {
+        // Firmware anterior: reset_error retomaba el pago pendiente.
+        await command('reset_error', {
+          changer: c
+        });
+      }
+
+      toast(`Recuperación enviada al cambiador ${c}`);
+      setTimeout(() => refresh().catch(() => {}), 1200);
+    }
+  });
+}
+
+function requestClearPending() {
+  const c = recoveryChanger();
+  const t = recoveryTelemetry();
+  const pending = Number(c === 1 ? t.pending1 : t.pending2) || 0;
+
+  openModal({
+    title: 'Limpiar pago pendiente',
+    text: `ATENCIÓN: eliminarás ${pending} monedas pendientes del cambiador ${c}. Úsalo solo si NO hay que entregar ese dinero.`,
+    onConfirm: async pin => {
+      await command('clear_pending', {
+        changer: c,
+        confirmationCode: pin
+      });
+
+      toast(`Pendiente del cambiador ${c} limpiado`);
+      setTimeout(() => refresh().catch(() => {}), 1200);
+    }
+  });
+}
+
 /* =========================================================
    BOTONES
 ========================================================= */
+
+if ($('recoveryChanger')) {
+  $('recoveryChanger').onchange = updateRecoveryStatus;
+}
+
+if ($('authorizeRecoveryBtn')) {
+  $('authorizeRecoveryBtn').onclick = requestRecovery;
+}
+
+if ($('resetRecoveryBtn')) {
+  $('resetRecoveryBtn').onclick = async () => {
+    const c = recoveryChanger();
+    try {
+      await command('reset_error', { changer: c });
+      toast(`Reset enviado al cambiador ${c}`);
+      setTimeout(() => refresh().catch(() => {}), 1200);
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+}
+
+if ($('clearPendingBtn')) {
+  $('clearPendingBtn').onclick = requestClearPending;
+}
 
 $('loginBtn').onclick =
   login;
